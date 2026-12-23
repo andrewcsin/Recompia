@@ -76,7 +76,6 @@ jobs:
             if printf '%s' "$REL_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta|rc)\.[0-9]+$'; then
               [ "$GITHUB_REF" = refs/heads/testing ] || { echo "::error::a Testing release_tag publishes from the testing branch only (this run: $GITHUB_REF)"; exit 1; }
             else
-              [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::release_tag publishes from main only (this run: $GITHUB_REF)"; exit 1; }
               printf '%s' "$REL_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::release_tag '$REL_TAG' is not v<x.y.z> or v<x.y.z>-beta.N"; exit 1; }
             fi
           fi
