@@ -1508,6 +1508,7 @@ jobs:
   # which the Android app runs to build the game library from the player's dump. A full LLVM cross build, so it is its own job and
   # cached on its script and versions: a run that changes neither takes the cache and is done in a minute.
   android-toolchain:
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -1555,6 +1556,7 @@ jobs:
   # on the phone from the player's own dump. Signed with the repository's key (secrets ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD,
   # ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD); a build-only run without them signs with the debug key, a publishing run stops.
   android-apk:
+    if: ${{ false }}
     needs: [release, android-toolchain]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
