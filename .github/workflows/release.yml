@@ -1,3 +1,4 @@
+# Windows-only customization: non-Windows platform jobs are disabled; publish requires only Windows and sources.
 # The release in four columns. release creates the GitHub release (title and notes from the tag's section of CHANGELOG.md)
 # and publishes the version every other job reads; twelve build jobs then run at once — payload (the shader translator),
 # runtime (pkp_rt) and launcher (the Tauri app) for Windows, macOS, Linux x64 and Linux arm64 — each on its own runner with
@@ -556,6 +557,7 @@ jobs:
 
   # The shader translator as a self-contained linux-x64 publish.
   linux-payload:
+    if: ${{ false }}
     needs: release
     outputs:
       version: ${{ needs.release.outputs.version }}
@@ -590,6 +592,7 @@ jobs:
 
   # The Linux runtime: libpkp_rt.so, the same sources as the other two, plus the export check the game exe links against.
   linux-runtime:
+    if: ${{ false }}
     needs: release
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -679,6 +682,7 @@ jobs:
 
   # The launcher as an AppImage, bundled with the static type2 runtime so it needs no libfuse2.
   linux-launcher:
+    if: ${{ false }}
     needs: release
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -781,6 +785,7 @@ jobs:
   # The Linux tar.gz: the AppImage, the runtime, the build kit and the shader translator, staged from this checkout (nothing
   # comes from another platform's build), then started once under Xvfb to prove it finds tools/.
   linux-package:
+    if: ${{ false }}
     needs: [linux-payload, linux-runtime, linux-launcher, licenses, pgo-tools]
     runs-on: ubuntu-22.04
     timeout-minutes: 40
@@ -901,6 +906,7 @@ jobs:
   # from CMAKE_SYSTEM_PROCESSOR, the launcher bundles an arm64 AppImage, and pkp_build.py picks the aarch64 Zig target on the
   # player's machine. The cache keys carry the architecture: an x64 build tree must never be reused here.
   linux-arm64-payload:
+    if: ${{ false }}
     needs: release
     outputs:
       version: ${{ needs.release.outputs.version }}
@@ -935,6 +941,7 @@ jobs:
 
   # The arm64 runtime: libpkp_rt.so from the same sources, with the same export check.
   linux-arm64-runtime:
+    if: ${{ false }}
     needs: release
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 60
@@ -1020,6 +1027,7 @@ jobs:
 
   # The arm64 launcher as an AppImage, with the arm64 static type2 runtime.
   linux-arm64-launcher:
+    if: ${{ false }}
     needs: release
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 60
@@ -1122,6 +1130,7 @@ jobs:
 
   # The arm64 tar.gz: the same content and checks as the x64 package, started once under Xvfb.
   linux-arm64-package:
+    if: ${{ false }}
     needs: [linux-arm64-payload, linux-arm64-runtime, linux-arm64-launcher, licenses]
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 40
@@ -1230,6 +1239,7 @@ jobs:
   # osx-arm64 publish, MoltenVK, the lifter, the SDK sources and the prompt icons. Linux does it, so the macOS runners only
   # compile.
   macos-payload:
+    if: ${{ false }}
     needs: release
     outputs:
       version: ${{ needs.release.outputs.version }}
@@ -1287,6 +1297,7 @@ jobs:
   # The macOS runtime dylib against the SDK's frameworks. It fetches MoltenVK itself rather than waiting for the payload job,
   # so all twelve build jobs stay siblings.
   macos-runtime:
+    if: ${{ false }}
     needs: release
     runs-on: macos-latest          # arm64, the port's target (macos-14 was x64 and its image was retired on 2 November 2026)
     timeout-minutes: 60
@@ -1354,6 +1365,7 @@ jobs:
 
   # The launcher binary (no bundler: the release is a plain folder, not a .app).
   macos-launcher:
+    if: ${{ false }}
     needs: release
     runs-on: macos-latest
     timeout-minutes: 60
@@ -1411,6 +1423,7 @@ jobs:
 
   # The macOS zip: the payload the Linux job staged, the dylib and the launcher, in one folder — no .app, no signature.
   macos-package:
+    if: ${{ false }}
     needs: [macos-payload, macos-runtime, macos-launcher, licenses]
     runs-on: macos-latest
     timeout-minutes: 40
@@ -1732,8 +1745,8 @@ jobs:
   # archives into the same release when they are built. A failed platform is re-run on its own ("Re-run failed jobs") and joins the
   # release then; a failed Windows or Linux x64 job leaves the release a draft until its re-run succeeds.
   publish:
-    needs: [release, windows-package, linux-package, sources]
-    if: ${{ !cancelled() && needs.windows-package.result == 'success' && needs.linux-package.result == 'success' && needs.sources.result == 'success' && (github.ref_type == 'tag' || inputs.release_tag != '') }}
+    needs: [release, windows-package, sources]
+    if: ${{ !cancelled() && needs.windows-package.result == 'success' && needs.sources.result == 'success' && (github.ref_type == 'tag' || inputs.release_tag != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -1743,10 +1756,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Recompia-${{ needs.release.outputs.version }}-windows-x64
-          path: build/assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: Recompia-${{ needs.release.outputs.version }}-linux-x86_64
           path: build/assets
 
       - name: Upload and publish
