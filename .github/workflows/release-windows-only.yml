@@ -1,0 +1,368 @@
+# Windows-only personal build, adapted from Recompia's upstream release.yml.
+# Manual dispatch only. Version labels the artifact; no GitHub Releases or tags are created.
+name: Release Windows Only
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Version of the selected source, e.g. v0.28.11 (artifact only; no publication)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-only-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VERSION: 23.1.4
+  RYUBING_COMMIT: a82350bb774f70fcbd41c9987bf67a3775409963
+  # MoltenVK, the Vulkan driver of the macOS package: the release archive the runtime links against and the package ships
+  MOLTENVK_VERSION: v1.4.2
+  # package the third-party payload comes from (make-release.ps1): the upstream v0.1.1 repository is gone, so our own last release
+  BASE_REPO: Dittobyte/Recompia
+  BASE_RELEASE: v0.8.2
+  # the libusb source release the Windows package's unchanged libusb-1.0.dll is built from (sources job; runtime/cmake/gfx_deps.cmake)
+  LIBUSB_VERSION: 1.0.30
+  LIBUSB_SOURCE: libusb-1.0.30.tar.bz2
+  LIBUSB_SHA256: fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
+  # Version of the selected source; no release is published.
+  REL_TAG: ${{ inputs.release_tag }}
+
+
+jobs:
+
+  release:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      stable: ${{ steps.v.outputs.stable }}
+      launcher_tag: ${{ steps.launcher.outputs.tag }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: v
+        run: |
+          set -euo pipefail
+          printf '%s' "$REL_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::Enter a stable version tag like v0.28.11"; exit 1; }
+          v=${REL_TAG#v}
+          latest=$(awk '/^## [0-9]+\.[0-9]+\.[0-9]+([ \t(]|$)/ { print $2; exit }' CHANGELOG.md)
+          [ "$latest" = "$v" ] || { echo "::error::Selected source changelog version $latest does not match $v. Select the correct source branch."; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "PRERELEASE=false" >> "$GITHUB_ENV"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          echo "stable=1" >> "$GITHUB_OUTPUT"
+
+      - name: The newest launcher release
+        id: launcher
+        run: |
+          tag=$(sh game-build/scripts/fetch-launcher.sh --tag)
+          echo "LAUNCHER_TAG=$tag" >> "$GITHUB_ENV"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # The optimized build's profile tools for the Windows x64 and Linux x64 packages (tools/build/pgo/tools, pkp_build.py --optimize):
+  # LLVM's profile runtime built with Zig 0.17.0 from the pinned compiler-rt 22.1.8 sources, and llvm-profdata from the pinned
+  # official LLVM 22.1.8 packages (clang 22.1.8 is Zig's, so the raw and indexed profile versions match), every download checked by
+  # sha256 (game-build/scripts/build-pgo-tools.sh). Cached by that script: the about 3 GB of downloads run only when it changes.
+  pgo-tools:
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read   # runs downloaded (sha-pinned) tools: no write access
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Profile tools (cache)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: build/pgo-tools
+          key: pgo-tools-${{ hashFiles('game-build/scripts/build-pgo-tools.sh') }}
+
+      - name: Profile tools
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: PGO_DL="$RUNNER_TEMP/pgo-dl" bash game-build/scripts/build-pgo-tools.sh build/pgo-tools
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pgo-tools
+          path: build/pgo-tools
+          if-no-files-found: error
+
+  # The shader translator as a self-contained win-x64 publish: Set up runs it once per game folder to translate the shader
+  # corpus, so every package carries it. Its own job, because the clone and the publish share nothing with the two compiles.
+  windows-payload:
+    needs: release
+    outputs:
+      version: ${{ needs.release.outputs.version }}
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Ryujinx sources cache
+        uses: actions/cache@v4
+        with:
+          path: refs/ryubing
+          key: ryujinx-${{ env.RYUBING_COMMIT }}
+
+      - name: Shader translator
+        run: |
+          if (-not (Test-Path refs/ryubing/.git)) { git clone --filter=blob:none https://git.ryujinx.app/ryubing/ryujinx.git refs/ryubing }
+          git -C refs/ryubing checkout -f $env:RYUBING_COMMIT
+          ./tools/shaders/scripts/setup_ryujinx.ps1
+          dotnet publish -c Release -r win-x64 --self-contained true tools/shaders/harness/SpirvHarness.csproj -o build/harness
+          if ($LASTEXITCODE) { exit 1 }
+          ./build/harness/spirv_harness.exe --help > $null
+          if ($LASTEXITCODE) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-payload
+          path: build/harness
+          compression-level: 6
+
+  # The Windows runtime: clang-cl against the MSVC SDK, ~600 translation units, the long pole of the platform.
+  windows-runtime:
+    needs: release
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Third-party sources cache
+        uses: actions/cache@v4
+        with:
+          path: build/deps
+          key: nxrt-deps-win-v1
+
+      # The MSI is a 400 MB download and install every run; the extracted tree is the same for a given version.
+
+      - name: LLVM ${{ env.LLVM_VERSION }} (cache)
+        id: llvm
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\LLVM
+          key: llvm-${{ env.LLVM_VERSION }}-win64-v1
+
+      - name: LLVM ${{ env.LLVM_VERSION }}
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          $msi = "$env:RUNNER_TEMP\llvm.msi"
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/LLVM-$env:LLVM_VERSION-win64.msi" -OutFile $msi -MaximumRetryCount 5 -RetryIntervalSec 30   # GitHub answers this large download with a 504 now and then
+          Start-Process msiexec -Wait -ArgumentList '/i', $msi, '/qn'
+          & 'C:\Program Files\LLVM\bin\clang-cl.exe' --version
+
+      - name: LLVM on PATH
+        run: |
+          'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ninja
+        run: choco install ninja -y --no-progress
+
+      - name: libvpx cache
+        id: vpx
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-libvpx-x64-windows-static-v1
+
+      - name: libvpx
+        if: steps.vpx.outputs.cache-hit != 'true'
+        run: C:\vcpkg\vcpkg.exe install libvpx:x64-windows-static
+
+      - name: Texture tools (astc2bc7, astcdec DLLs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./tools/textures/scripts/fetch_third_party.ps1
+          ./tools/textures/scripts/build.ps1
+
+      # github.com's direct release-asset downloads answered 504 for hours on 2026-11-08 while the release API kept working. CMake's FetchContent
+      # reuses a file in NXRT_DEPS_DIR (%LOCALAPPDATA%\nxrt\deps) when its SHA-256 matches, so the two release assets are put there first through the API.
+      # A failure here is not fatal: CMake then downloads them itself, as before.
+
+      - name: Pre-fetch release assets (API route)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $d = Join-Path $env:GITHUB_WORKSPACE 'build\deps'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          gh release download release-3.4.18 -R libsdl-org/SDL -p SDL3-3.4.18.tar.gz -D $d --clobber
+          if ($LASTEXITCODE) { Write-Warning 'SDL3 pre-fetch failed; CMake will download it' }
+          gh release download v1.5.7 -R facebook/zstd -p zstd-1.5.7.tar.gz -D $d --clobber
+          if ($LASTEXITCODE) { Write-Warning 'zstd pre-fetch failed; CMake will download it' }
+          exit 0
+
+      # The four archive dependencies (runtime/cmake/gfx_deps.cmake) come from codeload.github.com, which kept working while github.com/.../archive
+      # answered 503 on 2026-11-08. Each is checked against the same SHA-256 that CMake pins, extracted, and handed to CMake as its source
+      # (FETCHCONTENT_SOURCE_DIR_*). Any problem here leaves that dependency to CMake's own download, as before.
+
+      - name: Pre-fetch dependency sources (codeload)
+        run: |
+          $root = Join-Path $PWD 'build/depsrc'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $deps = @(
+            @{ n = 'VULKAN_HEADERS'; u = 'https://codeload.github.com/KhronosGroup/Vulkan-Headers/zip/refs/tags/vulkan-sdk-1.4.363.0'; h = 'f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81' },
+            @{ n = 'VOLK'; u = 'https://codeload.github.com/zeux/volk/zip/refs/tags/vulkan-sdk-1.4.363.0'; h = '889b90fdcbe9cee7b118339d640c6895b7be5c920d309c44b744692063275b3d' },
+            @{ n = 'VMA'; u = 'https://codeload.github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/zip/refs/tags/v3.4.0'; h = 'ce9a61ea5e72284ac9ccc152c214eef381ab57bfd7383f20232e5a652e3afda6' },
+            @{ n = 'IMGUI'; u = 'https://codeload.github.com/ocornut/imgui/zip/refs/tags/v1.92.9b'; h = 'e1c46d676c2bcb7ced847ba27f50553e33a19db97b3cadaec7f8be64449139f8' }
+          )
+          $dargs = @()
+          foreach ($d in $deps) {
+            $zip = Join-Path $root "$($d.n).zip"
+            curl.exe -fL --retry 5 --retry-delay 15 --retry-all-errors -o $zip $d.u
+            if ($LASTEXITCODE -ne 0) { Write-Warning "$($d.n): download failed, CMake will fetch it"; continue }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $d.h) { Write-Warning "$($d.n): checksum differs, CMake will fetch it"; continue }
+            $out = Join-Path $root $d.n
+            Expand-Archive $zip $out -Force
+            $inner = Get-ChildItem $out -Directory | Select-Object -First 1
+            if (-not $inner) { Write-Warning "$($d.n): nothing extracted"; continue }
+            $dargs += "-DFETCHCONTENT_SOURCE_DIR_$($d.n)=$($inner.FullName -replace '\\', '/')"
+          }
+          "CMAKE_DEP_ARGS=$($dargs -join ' ')" >> $env:GITHUB_ENV
+          Write-Output "dependency overrides: $($dargs.Count) of $($deps.Count)"
+          exit 0
+
+      - name: sccache (the GitHub Actions cache)
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: pkp_rt.dll
+        run: |
+          $depArgs = @()
+          if ($env:CMAKE_DEP_ARGS) { $depArgs = @($env:CMAKE_DEP_ARGS -split ' ' | Where-Object { $_ }) }
+          cmake -S game-build -B build/rtdll -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+                -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+                -DPKP_RT_DLL=ON -DPKP_RELEASE=ON "-DPKP_VERSION=$env:VERSION" `
+                "-DNXRT_DEPS_DIR=$env:GITHUB_WORKSPACE\build\deps" @depArgs
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build/rtdll --target pkp_rt
+
+      - name: recompia_server_rt.dll and recompia_world_rt.dll (co-op)
+        run: |
+          $depArgs = @()
+          if ($env:CMAKE_DEP_ARGS) { $depArgs = @($env:CMAKE_DEP_ARGS -split ' ' | Where-Object { $_ }) }
+          cmake -S game-build/world -B build/rtworld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+                -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+                -DPKP_RT_DLL=ON -DPKP_RELEASE=ON "-DPKP_VERSION=$env:VERSION" `
+                "-DNXRT_DEPS_DIR=$env:GITHUB_WORKSPACE\build\deps" @depArgs
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build/rtworld --target recompia_server_rt recompia_world_rt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-rt
+          path: |
+            build/rtdll/pkp_rt.dll
+            build/rtdll/pkp_rt.lib
+            build/rtdll/libusb-1.0.dll
+          compression-level: 6
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-rtworld
+          path: |
+            build/rtworld/recompia_server_rt.dll
+            build/rtworld/recompia_server_rt.lib
+            build/rtworld/recompia_world_rt.dll
+            build/rtworld/recompia_world_rt.lib
+          compression-level: 6
+
+  # The Windows zip: the payload, the runtime and the launcher around the base package (make-release.ps1), which carries the unchanged third-party
+  # payload — Zig, embedded Python, the FSR/Streamline DLLs, astcdec, fonts, icons and licences.
+  windows-package:
+    needs: [release, windows-payload, windows-runtime, pgo-tools]
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.windows-payload.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runtime from windows-runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: win-rt
+          path: build/rtdll
+
+      - name: Co-op runtimes from windows-runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: win-rtworld
+          path: build/rtworld
+
+      - name: The newest launcher release
+        run: sh game-build/scripts/fetch-launcher.sh windows-x64 build/launcher
+        shell: bash
+        env:
+          LAUNCHER_TAG: ${{ needs.release.outputs.launcher_tag }}
+
+      - name: Shader translator from windows-payload
+        uses: actions/download-artifact@v4
+        with:
+          name: win-payload
+          path: build/harness
+
+      - name: Profile tools from pgo-tools
+        uses: actions/download-artifact@v4
+        with:
+          name: pgo-tools
+          path: build/pgo-tools
+
+      - name: Package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the base release's own zip, one file: v0.8.2 is from before the rename and carries only PokopiaRecomp-0.8.2-win64.zip (the
+          # third-party payload, not an update asset, so it keeps its old name)
+          gh release download $env:BASE_RELEASE -R $env:BASE_REPO -p 'PokopiaRecomp-*-win64.zip' -D build/base
+          ./game-build/scripts/make-release.ps1 -Version $env:VERSION -Base (Get-Item build/base/*.zip).FullName -RtDir build/rtdll -WorldRtDir build/rtworld `
+              -Launcher build/launcher -Harness build/harness -PgoTools build/pgo-tools/windows-x64 -Out build/rel
+
+      - name: Check the packages
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          function Names([string]$zip) { $a = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path); try { $a.Entries.FullName } finally { $a.Dispose() } }
+          $new = Names "build/rel/Recompia-$env:VERSION-windows-x64.zip"
+          foreach ($f in 'Recompia.exe', 'PokopiaLauncher.exe', 'pkp_rt.dll', 'README.txt', 'tools/build/pkp_build.py',
+                      'tools/build/version.txt', 'tools/build/translator_rev.txt', 'licenses/launcher/THIRD_PARTY_CRATES.txt',
+                      'recompia_server_rt.dll', 'recompia_world_rt.dll', 'tools/build/sdk/recompia_server_rt.lib', 'tools/build/sdk/recompia_world_rt.lib',
+                      'tools/build/pkp_coop.py', 'tools/build/recomp/games/pkp/lift_edit.py',
+                      'tools/build/pgo/pkp_pgo.py', 'tools/build/pgo/tools/llvm-profdata.exe', 'tools/build/pgo/tools/libclang_rt.profile.a') {
+            if ("Recompia-$env:VERSION/$f" -notin $new) { throw "missing $f in the Recompia zip" }
+          }
+          if (@(Get-ChildItem build/rel/*.zip).Count -ne 1) { throw 'build/rel holds more than the Recompia zip' }
+          Get-ChildItem build/rel/*.zip | ForEach-Object { "{0}  {1:N0} MiB" -f $_.Name, ($_.Length / 1MB) }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Recompia-${{ env.VERSION }}-windows-x64
+          path: build/rel/*.zip
+          compression-level: 0
+
